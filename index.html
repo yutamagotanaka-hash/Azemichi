@@ -1,0 +1,1887 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>あぜ道の草抜き</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #9ea88e;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic", sans-serif;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+  #hint {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(45, 40, 32, 0.55);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    color: rgba(255, 252, 245, 0.92);
+    padding: 10px 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    letter-spacing: 0.03em;
+    pointer-events: none;
+    transition: opacity 0.8s ease;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+  }
+  #sound-btn {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    background: rgba(45, 40, 32, 0.45);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: rgba(255, 252, 245, 0.9);
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.2s ease, transform 0.1s ease;
+  }
+  #sound-btn:active {
+    transform: scale(0.96);
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<button id="sound-btn" type="button">音: OFF</button>
+<div id="hint">草の根元をつまんで、じわっと上へ引き抜く（地面をなぞると横へ移動）</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const hintEl = document.getElementById('hint');
+const soundBtn = document.getElementById('sound-btn');
+
+let width = window.innerWidth;
+let height = window.innerHeight;
+let dpr = 1;
+
+let cameraX = 0;
+let targetCameraX = 0;
+
+let weeds = [];
+let particles = [];
+let droppedWeeds = [];
+let bokehOrbs = [];
+
+let activeWeed = null;
+let heldWeed = null;
+let isPanning = false;
+let panStartX = 0;
+let panStartCameraX = 0;
+let hasPulledOnce = false;
+
+const pointer = {
+  down: false,
+  x: 0,
+  y: 0,
+  prevX: 0,
+  prevY: 0
+};
+
+// サウンド（Web Audio APIによる環境音・引き抜き音）
+let soundEnabled = false;
+let audioCtx = null;
+let tensionOsc = null;
+let tensionGain = null;
+
+function unlockAudio() {
+  if (!soundEnabled) return;
+  initAudio();
+  if (!audioCtx) return;
+  try {
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+    // モバイルブラウザ向けに無音バッファを再生してオーディオ出力を確実に有効化
+    const buffer = audioCtx.createBuffer(1, 1, 22050);
+    const source = audioCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audioCtx.destination);
+    source.start(0);
+  } catch (e) {}
+}
+
+soundBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  soundEnabled = !soundEnabled;
+  soundBtn.textContent = soundEnabled ? '音: ON' : '音: OFF';
+  if (soundEnabled) {
+    unlockAudio();
+    playPullResultSound('grab');
+  } else {
+    stopTensionSound();
+  }
+});
+
+function initAudio() {
+  try {
+    if (!audioCtx) {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextClass) {
+        audioCtx = new AudioContextClass();
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  } catch (e) {
+    // 音声初期化エラーは無視して動作を継続
+  }
+}
+
+function startTensionSound() {
+  if (!soundEnabled) return;
+  unlockAudio();
+  if (!audioCtx) return;
+  try {
+    stopTensionSound();
+    tensionOsc = audioCtx.createOscillator();
+    tensionGain = audioCtx.createGain();
+    tensionOsc.type = 'triangle';
+    tensionOsc.frequency.setValueAtTime(65, audioCtx.currentTime);
+    tensionGain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+    tensionOsc.connect(tensionGain);
+    tensionGain.connect(audioCtx.destination);
+    tensionOsc.start();
+  } catch (e) {}
+}
+
+function updateTensionSound(tension, speed) {
+  if (!soundEnabled || !audioCtx || !tensionOsc || !tensionGain) return;
+  try {
+    const now = audioCtx.currentTime;
+    const freq = 60 + tension * 95 + Math.min(speed * 2, 40);
+    const vol = Math.min(0.08, 0.01 + tension * 0.05 + speed * 0.003);
+    tensionOsc.frequency.setTargetAtTime(freq, now, 0.04);
+    tensionGain.gain.setTargetAtTime(vol, now, 0.04);
+  } catch (e) {}
+}
+
+function stopTensionSound() {
+  if (tensionOsc) {
+    try {
+      tensionOsc.stop();
+      tensionOsc.disconnect();
+    } catch (e) {}
+    tensionOsc = null;
+  }
+  if (tensionGain) {
+    try {
+      tensionGain.disconnect();
+    } catch (e) {}
+    tensionGain = null;
+  }
+}
+
+function playPullResultSound(type, quality = 0.5) {
+  if (!soundEnabled) return;
+  unlockAudio();
+  if (!audioCtx) return;
+  try {
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    if (type === 'grab') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(140, now);
+      osc.frequency.exponentialRampToValueAtTime(95, now + 0.04);
+      gain.gain.setValueAtTime(0.05, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      osc.start(now);
+      osc.stop(now + 0.05);
+    } else if (type === 'clean') {
+      // 土から軽快に抜ける「キュポッ」という音＋控えめな土の音
+      osc.type = 'sine';
+      const startFreq = 165 + quality * 30;
+      const peakFreq = 540 + quality * 110;
+      osc.frequency.setValueAtTime(startFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(peakFreq, now + 0.065);
+      osc.frequency.exponentialRampToValueAtTime(peakFreq * 0.78, now + 0.11);
+
+      gain.gain.setValueAtTime(0.01, now);
+      gain.gain.linearRampToValueAtTime(0.15, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.115);
+
+      osc.start(now);
+      osc.stop(now + 0.12);
+      playNoiseBurst(0.11, 480, 0.055);
+    } else if (type === 'snap') {
+      // 途中でブチッと繊維がちぎれる音
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(165, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.08);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      osc.start(now);
+      osc.stop(now + 0.095);
+      playNoiseBurst(0.07, 1400, 0.14);
+    }
+  } catch (e) {}
+}
+
+// 葉擦れや土が落ちる時のノイズ音を生成
+function playNoiseBurst(duration, filterFreq, volume) {
+  if (!soundEnabled) return;
+  unlockAudio();
+  if (!audioCtx) return;
+  try {
+    const bufferSize = Math.max(1, Math.floor(audioCtx.sampleRate * duration));
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.45));
+    }
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(filterFreq, audioCtx.currentTime);
+    filter.Q.setValueAtTime(1.4, audioCtx.currentTime);
+
+    const safeVol = Math.max(0.001, volume);
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(safeVol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    noise.start();
+  } catch (e) {}
+}
+
+let lastRustleTime = 0;
+function playShakeSound(intensity) {
+  if (!soundEnabled) return;
+  initAudio();
+  if (!audioCtx) return;
+  const now = performance.now();
+  if (now - lastRustleTime < 95) return;
+  lastRustleTime = now;
+
+  const vol = Math.min(0.08, 0.015 + intensity * 0.0025);
+  const freq = 950 + Math.random() * 500;
+  playNoiseBurst(0.09, freq, vol);
+}
+
+// 雑草の種類（タンポポ、スミレ、オオバコ：双子葉類・主根と側根）
+const WEED_TYPES = ['tanpopo', 'sumire', 'oobako'];
+
+class Weed {
+  constructor(worldX) {
+    this.worldX = worldX;
+    this.type = WEED_TYPES[Math.floor(Math.random() * WEED_TYPES.length)];
+
+    // 奥行き（0.0: 奥 〜 1.0: 手前）と、個体ごとの大小バリエーション
+    this.depth = Math.random();
+    this.parallax = 0.88 + this.depth * 0.12;
+    const sizeRoll = Math.random();
+    // 小ぶりな個体から大柄な個体まで幅広く生成
+    this.sizeFactor = sizeRoll < 0.25
+      ? 0.62 + Math.random() * 0.22
+      : sizeRoll > 0.78
+        ? 1.18 + Math.random() * 0.32
+        : 0.85 + Math.random() * 0.32;
+    this.depthScale = 0.78 + this.depth * 0.32;
+    this.perspectiveScale = this.depthScale * this.sizeFactor;
+    this.flowerScale = (0.7 + Math.random() * 0.75) * (0.85 + this.depth * 0.25);
+
+    // 双子葉類のロゼット葉の広がりと、深い主根の長さ
+    this.baseHeight = (this.type === 'oobako' ? 145 + Math.random() * 75 : 165 + Math.random() * 105) * this.perspectiveScale;
+    this.rootDepth = (this.type === 'tanpopo'
+      ? 140 + Math.random() * 80
+      : this.type === 'oobako'
+        ? 105 + Math.random() * 60
+        : 115 + Math.random() * 65) * this.perspectiveScale;
+    this.progress = 0;
+    this.tension = 0;
+    this.swayPhase = Math.random() * Math.PI * 2;
+    this.swaySpeed = 0.0008 + Math.random() * 0.0009;
+    // 奥行きに応じた地面のY位置オフセット（奥ほど上、手前ほど下）
+    this.depthOffset = (this.depth - 0.35) * 44;
+
+    const hue = this.type === 'tanpopo'
+      ? 92 + Math.random() * 14
+      : this.type === 'sumire'
+        ? 104 + Math.random() * 14
+        : 98 + Math.random() * 14;
+    // 奥にある草は少しだけ彩度と明度を落ち着かせて遠近感を出す
+    const depthDim = (1 - this.depth) * 7;
+    const sat = (this.type === 'oobako' ? 36 + Math.random() * 14 : 42 + Math.random() * 16) - depthDim;
+    const lit = (this.type === 'oobako' ? 27 + Math.random() * 10 : 31 + Math.random() * 11) - depthDim * 0.4;
+    this.stemColor = `hsl(${hue}, ${sat}%, ${lit}%)`;
+    this.stemHighlight = `hsl(${hue + 6}, ${sat + 10}%, ${lit + 17}%)`;
+    this.leafColor = `hsl(${hue - 5}, ${sat - 4}%, ${lit - 5}%)`;
+    this.flowerColor = this.type === 'tanpopo'
+      ? `hsl(${44 + Math.random() * 10}, 92%, ${52 + this.depth * 4}%)`
+      : this.type === 'sumire'
+        ? `hsl(${266 + Math.random() * 20}, ${54 + this.depth * 8}%, ${46 + this.depth * 5}%)`
+        : `hsl(${86 + Math.random() * 12}, 38%, 44%)`;
+
+    // ロゼット状に広がる葉と花茎の構成
+    this.leaves = [];
+    const leafCount = this.type === 'oobako' ? 5 + Math.floor(Math.random() * 3) : 6 + Math.floor(Math.random() * 4);
+    for (let i = 0; i < leafCount; i++) {
+      const norm = leafCount === 1 ? 0 : (i / (leafCount - 1)) * 2 - 1;
+      const spread = this.type === 'oobako' ? 1.18 : 1.08;
+      const angle = norm * spread + (Math.random() - 0.5) * 0.16;
+      const lenFactor = 0.72 + (1 - Math.abs(norm) * 0.35) * 0.45 + Math.random() * 0.15;
+      const leafLen = this.baseHeight * 0.65 * lenFactor;
+      const leafWidth = (this.type === 'oobako'
+        ? 26 + Math.random() * 12
+        : this.type === 'sumire'
+          ? 20 + Math.random() * 9
+          : 15 + Math.random() * 7) * this.perspectiveScale;
+
+      this.leaves.push({
+        angle: angle,
+        len: leafLen,
+        width: leafWidth,
+        droop: 0.25 + Math.abs(norm) * 0.45 + Math.random() * 0.15,
+        baseOffsetX: norm * 10 * this.perspectiveScale,
+        color: i % 2 === 0 ? this.stemColor : this.leafColor,
+        highlight: this.stemHighlight
+      });
+    }
+
+    // 花茎・花穂の生成（大小の花が咲くように本数と高さを調整）
+    this.stalks = [];
+    const stalkCount = this.type === 'tanpopo' ? (Math.random() < 0.65 ? 1 : 2)
+      : this.type === 'sumire' ? (1 + Math.floor(Math.random() * 2))
+      : (Math.random() < 0.7 ? 1 : 0);
+
+    for (let i = 0; i < stalkCount; i++) {
+      const angle = (Math.random() - 0.5) * 0.44;
+      const individualFlowerScale = this.flowerScale * (i === 0 ? 1.0 : 0.72 + Math.random() * 0.3);
+      this.stalks.push({
+        angle: angle,
+        curve: angle + (Math.random() - 0.5) * 0.28,
+        len: this.baseHeight * (this.type === 'tanpopo' ? 0.95 + Math.random() * 0.35 : 0.8 + Math.random() * 0.3),
+        baseOffsetX: (Math.random() - 0.5) * 6 * this.perspectiveScale,
+        isFluff: this.type === 'tanpopo' && Math.random() < 0.25,
+        flowerScale: individualFlowerScale
+      });
+    }
+
+    // 双子葉類特有の「主根（太い直根）＋側根（枝分かれする細い根）」を物理演算の紐（チェーン）として構築
+    const tapSegments = 9;
+    const tapNodes = [];
+    for (let i = 0; i <= tapSegments; i++) {
+      const t = i / tapSegments;
+      tapNodes.push({
+        x: 0,
+        y: t * this.rootDepth,
+        oldX: 0,
+        oldY: t * this.rootDepth,
+        restCurve: Math.sin(t * Math.PI * 1.3) * (Math.random() - 0.5) * 14
+      });
+    }
+
+    const lateralCount = 11 + Math.floor(Math.random() * 7);
+    const laterals = [];
+
+    for (let i = 0; i < lateralCount; i++) {
+      const attachIdx = 1 + Math.floor((i / lateralCount) * (tapSegments - 1));
+      const t = attachIdx / tapSegments;
+      const side = i % 2 === 0 ? -1 : 1;
+      const latLen = this.rootDepth * (0.28 + (1 - t * 0.45) * 0.36) * (0.75 + Math.random() * 0.55);
+      const latSegs = 4;
+      const segLen = latLen / latSegs;
+      const latNodes = [];
+
+      for (let j = 0; j <= latSegs; j++) {
+        const ny = attachIdx * (this.rootDepth / tapSegments) + j * segLen;
+        latNodes.push({
+          x: 0,
+          y: ny,
+          oldX: 0,
+          oldY: ny
+        });
+      }
+
+      laterals.push({
+        attachIdx: attachIdx,
+        t: t,
+        side: side,
+        len: latLen,
+        segLen: segLen,
+        nodes: latNodes,
+        rootSpring: side * (0.55 + Math.random() * 0.55) * this.perspectiveScale,
+        wigglePhase: Math.random() * Math.PI * 2,
+        thickness: Math.max(0.75, (1 - t * 0.5) * (1.7 + Math.random() * 0.85) * this.perspectiveScale),
+        hasSubBranch: Math.random() < 0.65,
+        subNodeIdx: 1 + Math.floor(Math.random() * 2),
+        subLen: latLen * (0.35 + Math.random() * 0.2),
+        subSide: (Math.random() < 0.6 ? side : -side),
+        dirts: Array.from({ length: Math.max(1, Math.round((1 + Math.floor(Math.random() * 3)) * this.sizeFactor)) }, () => ({
+          nodeIdx: 1 + Math.floor(Math.random() * latSegs),
+          offsetX: (Math.random() - 0.5) * 4 * this.depthScale,
+          offsetY: (Math.random() - 0.5) * 4 * this.depthScale,
+          // 土の粒の大きさは草のサイズに依存せず、奥行き（遠近感）のみで決まる
+          size: (2.2 + Math.random() * 3.4) * this.depthScale,
+          color: Math.random() < 0.5 ? '#5c5142' : '#4a4033',
+          // 粘着力（高いほど落ちにくく、ごく一部は激しく振ってもなかなか取れない）
+          stickiness: Math.random() < 0.14 ? 0.94 + Math.random() * 0.055 : 0.45 + Math.random() * 0.42,
+          attached: true
+        }))
+      });
+    }
+
+    // 主根自体にも大小の土塊を付着させる（草が大きいほど粒の「量」が増える）
+    const tapDirts = [];
+    const tapDirtCount = Math.max(3, Math.round((6 + Math.floor(Math.random() * 6)) * Math.pow(this.sizeFactor, 1.35)));
+    for (let i = 0; i < tapDirtCount; i++) {
+      tapDirts.push({
+        nodeIdx: 1 + Math.floor(Math.random() * (tapSegments - 1)),
+        offsetX: (Math.random() - 0.5) * 11 * this.perspectiveScale,
+        offsetY: (Math.random() - 0.5) * 6 * this.depthScale,
+        size: (2.6 + Math.random() * 4.2) * this.depthScale,
+        color: Math.random() < 0.5 ? '#574c3d' : '#695c4b',
+        stickiness: Math.random() < 0.18 ? 0.95 + Math.random() * 0.045 : 0.5 + Math.random() * 0.4,
+        attached: true
+      });
+    }
+
+    this.taproot = {
+      depth: this.rootDepth,
+      segLen: this.rootDepth / tapSegments,
+      baseWidth: (this.type === 'tanpopo' ? 13.5 + Math.random() * 4.5 : this.type === 'oobako' ? 11 + Math.random() * 3.5 : 9.5 + Math.random() * 3) * this.perspectiveScale,
+      nodes: tapNodes,
+      laterals: laterals,
+      tapDirts: tapDirts,
+      snapped: false,
+      initialized: false
+    };
+
+    this.resistance = (this.type === 'oobako' ? 1.15 + Math.random() * 0.45 : 0.9 + Math.random() * 0.5) * (0.8 + this.perspectiveScale * 0.25);
+    this.state = 'planted';
+    this.shakeX = 0;
+    this.releaseVel = 0;
+  }
+
+  getScreenX() {
+    return this.worldX - cameraX * this.parallax;
+  }
+
+  getGroundY() {
+    return height * 0.64 + this.depthOffset;
+  }
+
+  getGripPos(time) {
+    const gx = this.getScreenX();
+    const gy = this.getGroundY();
+    const sway = Math.sin(time * this.swaySpeed + this.swayPhase) * 5 * this.perspectiveScale;
+    const lift = this.progress * (this.rootDepth * 0.85);
+    return {
+      x: gx + sway * 0.3,
+      y: gy - 34 * this.perspectiveScale - lift
+    };
+  }
+
+  update(time) {
+    if (activeWeed !== this) {
+      this.tension *= 0.82;
+      this.shakeX = 0;
+      this.releaseVel = 0;
+    } else {
+      if (this.tension > 0.5) {
+        const amp = (this.tension - 0.5) * 11 * this.perspectiveScale;
+        this.shakeX = (Math.random() - 0.5) * amp;
+      } else {
+        this.shakeX = 0;
+      }
+
+      // 根が8割以上抜けて土の抵抗が弱まったら、残りがスルスルと滑らかに抜け切る
+      if (this.progress > 0.82 && this.releaseVel > 0) {
+        this.progress += this.releaseVel;
+        this.releaseVel *= 0.94;
+        if (this.progress >= 1.0) {
+          completeWeedPull(this, pointer.x, pointer.y);
+          return;
+        }
+      }
+    }
+
+    // 引っ張り中の根の物理シミュレーション（土の穴に拘束され、出た部分から重力で垂れる）
+    if (this.state === 'planted' && this.progress > 0) {
+      const gy = this.getGroundY();
+      const lift = this.progress * this.taproot.depth;
+      const screenX = this.getScreenX();
+      const baseScreenX = screenX + this.shakeX * 0.45;
+      const baseY = gy - lift;
+      updateTaprootPhysics(this.taproot, baseScreenX, baseY, gy, screenX, time);
+    }
+  }
+
+  draw(ctx, time) {
+    const gx = this.getScreenX();
+    if (gx < -260 || gx > width + 260) return;
+
+    const gy = this.getGroundY();
+    const sc = this.perspectiveScale;
+    const sway = activeWeed === this ? 0 : Math.sin(time * this.swaySpeed + this.swayPhase) * 6 * sc;
+    const lift = this.progress * this.taproot.depth;
+    const moundLift = activeWeed === this ? Math.min(14 * sc, this.progress * 20 * sc + this.tension * 8 * sc) : 0;
+
+    ctx.save();
+
+    // 1. 途中でちぎれた後の地上残骸（根頭とちぎれた葉柄）
+    if (this.state === 'snapped_base') {
+      drawSoilMound(ctx, gx, gy, 28 * sc, 7.5 * sc, false);
+
+      ctx.fillStyle = '#e8e2cf';
+      ctx.beginPath();
+      ctx.ellipse(gx, gy - 2 * sc, 7 * sc, 3.5 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      this.leaves.slice(0, 4).forEach((lf, idx) => {
+        const stubLen = (16 + (idx % 2) * 8) * sc;
+        const bx = gx + lf.baseOffsetX * 0.7;
+        const tx = bx + Math.sin(lf.angle * 0.8) * stubLen;
+        const ty = gy - Math.cos(lf.angle * 0.6) * stubLen;
+
+        ctx.strokeStyle = lf.color;
+        ctx.lineWidth = 4.5 * sc;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(bx, gy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f4f1e4';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 2.2 * sc, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+      return;
+    }
+
+    const baseY = gy - lift;
+
+    // 2. 株元の盛り上がった土塊と、根が抜けてくる地中の穴
+    drawSoilMound(ctx, gx, gy - moundLift * 0.25, (30 + moundLift * 1.0) * sc, (8 + moundLift * 0.65) * sc, lift > 1.5);
+
+    // 3. 地中から引き抜かれて現れる「主根と側根」
+    if (lift > 1.5) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(gx - 260, 0, 520, gy);
+      ctx.clip();
+
+      drawTaprootSystem(
+        ctx,
+        this.taproot,
+        0,
+        time
+      );
+      ctx.restore();
+    }
+
+    // 4. 双子葉類のロゼット葉と花茎を描画
+    const pullBend = activeWeed === this ? (pointer.x - gx) * 0.22 : sway;
+    const squeeze = activeWeed === this ? (1 - Math.min(0.55, this.progress * 0.38 + this.tension * 0.25)) : 1;
+
+    drawDicotFoliage(
+      ctx,
+      this.type,
+      gx + this.shakeX * 0.45,
+      baseY,
+      this.leaves,
+      this.stalks,
+      this.flowerColor,
+      this.stemColor,
+      squeeze,
+      pullBend,
+      this.shakeX,
+      sc
+    );
+
+    // 5. つまんでいる時の指先の視覚表現
+    if (activeWeed === this) {
+      const grip = this.getGripPos(time);
+      ctx.fillStyle = 'rgba(55, 47, 38, 0.14)';
+      ctx.beginPath();
+      ctx.arc(grip.x + this.shakeX, grip.y, 20 * sc, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+}
+
+// 株元の土の盛り上がりと、引き抜き時の穴を描画
+function drawSoilMound(ctx, x, y, rx, ry, hasHole = false) {
+  ctx.fillStyle = '#5e5344';
+  ctx.beginPath();
+  ctx.ellipse(x, y + 2, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#786b58';
+  ctx.beginPath();
+  ctx.ellipse(x - rx * 0.1, y, rx * 0.82, ry * 0.72, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (hasHole) {
+    ctx.fillStyle = '#362e24';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 0.5, Math.min(11, rx * 0.32), Math.min(4.2, ry * 0.45), 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// 双子葉類（タンポポ・スミレ・オオバコ）の葉と花を描画
+function drawDicotFoliage(ctx, type, rootX, rootY, leaves, stalks, flowerColor, stemColor, squeeze, pullBend, shakeX, scale = 1.0) {
+  leaves.forEach(lf => {
+    const bx = rootX + lf.baseOffsetX * squeeze;
+    const effAngle = lf.angle * squeeze;
+    const droop = lf.droop * squeeze;
+
+    const tipX = bx + Math.sin(effAngle) * lf.len + pullBend * 0.75 + shakeX;
+    const tipY = rootY - Math.cos(effAngle) * lf.len * (1 - droop * 0.45);
+    const ctrlX = bx + Math.sin(effAngle * 0.65) * (lf.len * 0.52) + pullBend * 0.35;
+    const ctrlY = rootY - Math.cos(effAngle * 0.65) * (lf.len * 0.62);
+
+    if (type === 'tanpopo') {
+      drawDandelionLeaf(ctx, bx, rootY, ctrlX, ctrlY, tipX, tipY, lf.width, lf.color, lf.highlight);
+    } else if (type === 'sumire') {
+      drawVioletLeaf(ctx, bx, rootY, ctrlX, ctrlY, tipX, tipY, lf.width, lf.color, lf.highlight);
+    } else {
+      drawPlantainLeaf(ctx, bx, rootY, ctrlX, ctrlY, tipX, tipY, lf.width, lf.color, lf.highlight);
+    }
+  });
+
+  stalks.forEach(st => {
+    const bx = rootX + st.baseOffsetX * squeeze;
+    const effAngle = st.angle * squeeze;
+    const effCurve = st.curve * squeeze;
+    const tipX = bx + Math.sin(effCurve) * st.len + pullBend * 1.15 + shakeX;
+    const tipY = rootY - Math.cos(effAngle) * st.len;
+    const ctrlX = bx + Math.sin(effAngle * 0.5) * (st.len * 0.5) + pullBend * 0.5;
+    const ctrlY = rootY - Math.cos(effAngle * 0.5) * (st.len * 0.55);
+
+    const grad = ctx.createLinearGradient(bx, rootY, bx, rootY - 45 * scale);
+    grad.addColorStop(0, '#f2efe2');
+    grad.addColorStop(0.5, '#c9d6a3');
+    grad.addColorStop(1, stemColor);
+
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = (type === 'tanpopo' ? 4.2 : type === 'oobako' ? 3.6 : 2.6) * scale;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(bx, rootY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+    ctx.stroke();
+
+    drawDicotFlower(ctx, type, tipX, tipY, ctrlX, ctrlY, flowerColor, stemColor, st.isFluff, st.flowerScale || scale);
+  });
+}
+
+// タンポポの葉（羽状深裂・ギザギザの鋸歯と白っぽい太い主脈）
+function drawDandelionLeaf(ctx, x0, y0, cx, cy, x1, y1, maxW, color, highlightColor) {
+  const steps = 6;
+  const leftPts = [];
+  const rightPts = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const inv = 1 - t;
+    const px = inv * inv * x0 + 2 * inv * t * cx + t * t * x1;
+    const py = inv * inv * y0 + 2 * inv * t * cy + t * t * y1;
+
+    const tx = 2 * inv * (cx - x0) + 2 * t * (x1 - cx);
+    const ty = 2 * inv * (cy - y0) + 2 * t * (y1 - cy);
+    const len = Math.hypot(tx, ty) || 1;
+    const nx = -ty / len;
+    const ny = tx / len;
+
+    const env = Math.sin(t * Math.PI) * (0.45 + t * 0.65);
+    const w = maxW * 0.52 * env;
+
+    if (i > 0 && i < steps) {
+      const toothOut = w * 1.28;
+      const toothIn = w * 0.42;
+      const backShiftX = -(tx / len) * 6;
+      const backShiftY = -(ty / len) * 6;
+
+      leftPts.push({ x: px - nx * toothOut + backShiftX, y: py - ny * toothOut + backShiftY });
+      leftPts.push({ x: px - nx * toothIn, y: py - ny * toothIn });
+
+      rightPts.push({ x: px + nx * toothOut + backShiftX, y: py + ny * toothOut + backShiftY });
+      rightPts.push({ x: px + nx * toothIn, y: py + ny * toothIn });
+    } else {
+      leftPts.push({ x: px - nx * (w * 0.3), y: py - ny * (w * 0.3) });
+      rightPts.push({ x: px + nx * (w * 0.3), y: py + ny * (w * 0.3) });
+    }
+  }
+
+  const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+  grad.addColorStop(0, '#ebe8d8');
+  grad.addColorStop(0.22, color);
+  grad.addColorStop(1, highlightColor);
+
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  for (const p of leftPts) ctx.lineTo(p.x, p.y);
+  ctx.lineTo(x1, y1);
+  for (let i = rightPts.length - 1; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(235, 240, 212, 0.55)';
+  ctx.lineWidth = 2.0;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.quadraticCurveTo(cx, cy, x1, y1);
+  ctx.stroke();
+}
+
+// スミレの葉（長い葉柄と丸みのあるハート型の葉身）
+function drawVioletLeaf(ctx, x0, y0, cx, cy, x1, y1, maxW, color, highlightColor) {
+  const bladeBaseX = x0 + (x1 - x0) * 0.48;
+  const bladeBaseY = y0 + (y1 - y0) * 0.48;
+
+  const stalkGrad = ctx.createLinearGradient(x0, y0, bladeBaseX, bladeBaseY);
+  stalkGrad.addColorStop(0, '#f2efe2');
+  stalkGrad.addColorStop(0.4, '#c7d4a5');
+  stalkGrad.addColorStop(1, color);
+
+  ctx.strokeStyle = stalkGrad;
+  ctx.lineWidth = 2.8;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.quadraticCurveTo(cx, cy, bladeBaseX, bladeBaseY);
+  ctx.stroke();
+
+  const angle = Math.atan2(y1 - bladeBaseY, x1 - bladeBaseX);
+  const bladeLen = Math.hypot(x1 - bladeBaseX, y1 - bladeBaseY) * 1.15;
+  const bladeW = maxW * 0.85;
+
+  ctx.save();
+  ctx.translate(bladeBaseX, bladeBaseY);
+  ctx.rotate(angle);
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(-bladeLen * 0.25, -bladeW * 0.75, bladeLen * 0.45, -bladeW * 0.95, bladeLen, 0);
+  ctx.bezierCurveTo(bladeLen * 0.45, bladeW * 0.95, -bladeLen * 0.25, bladeW * 0.75, 0, 0);
+  ctx.fill();
+
+  ctx.strokeStyle = highlightColor;
+  ctx.globalAlpha = 0.45;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(bladeLen * 0.85, 0);
+  ctx.moveTo(bladeLen * 0.25, 0);
+  ctx.lineTo(bladeLen * 0.55, -bladeW * 0.38);
+  ctx.moveTo(bladeLen * 0.25, 0);
+  ctx.lineTo(bladeLen * 0.55, bladeW * 0.38);
+  ctx.stroke();
+  ctx.globalAlpha = 1.0;
+
+  ctx.restore();
+}
+
+// オオバコの葉（幅広い楕円形＋はっきりした5本の縦走脈）
+function drawPlantainLeaf(ctx, x0, y0, cx, cy, x1, y1, maxW, color, highlightColor) {
+  const stalkEndX = x0 + (x1 - x0) * 0.26;
+  const stalkEndY = y0 + (y1 - y0) * 0.26;
+
+  ctx.strokeStyle = '#d9dec4';
+  ctx.lineWidth = 4.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(stalkEndX, stalkEndY);
+  ctx.stroke();
+
+  const angle = Math.atan2(y1 - stalkEndY, x1 - stalkEndX);
+  const bladeLen = Math.hypot(x1 - stalkEndX, y1 - stalkEndY) * 1.08;
+  const bladeW = maxW * 0.78;
+
+  ctx.save();
+  ctx.translate(stalkEndX, stalkEndY);
+  ctx.rotate(angle);
+
+  const grad = ctx.createLinearGradient(0, 0, bladeLen, 0);
+  grad.addColorStop(0, '#c8d1b2');
+  grad.addColorStop(0.25, color);
+  grad.addColorStop(1, highlightColor);
+
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(bladeLen * 0.22, -bladeW, bladeLen * 0.78, -bladeW * 0.92, bladeLen, 0);
+  ctx.bezierCurveTo(bladeLen * 0.78, bladeW * 0.92, bladeLen * 0.22, bladeW, 0, 0);
+  ctx.fill();
+
+  // オオバコ特有の平行脈（弓状に走る5本の葉脈）
+  ctx.strokeStyle = 'rgba(225, 235, 200, 0.45)';
+  ctx.lineWidth = 1.15;
+  [-0.55, -0.28, 0, 0.28, 0.55].forEach(v => {
+    ctx.beginPath();
+    ctx.moveTo(2, 0);
+    ctx.quadraticCurveTo(bladeLen * 0.5, bladeW * v * 1.15, bladeLen * 0.94, 0);
+    ctx.stroke();
+  });
+
+  ctx.restore();
+}
+
+// 種類ごとの花・綿毛・花穂を描画
+function drawDicotFlower(ctx, type, x, y, cx, cy, flowerColor, stemColor, isFluff, flowerScale = 1.0) {
+  const angle = Math.atan2(y - cy, x - cx);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(flowerScale, flowerScale);
+
+  if (type === 'tanpopo') {
+    if (isFluff) {
+      // タンポポの綿毛
+      ctx.fillStyle = '#5c6648';
+      ctx.beginPath();
+      ctx.arc(0, 2, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 253, 245, 0.78)';
+      ctx.lineWidth = 0.9;
+      for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        const r = 16 + (i % 3) * 2.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // タンポポの黄色い頭状花
+      ctx.rotate(angle + Math.PI * 0.5);
+      ctx.fillStyle = stemColor;
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 8, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const petals = 22;
+      for (let i = 0; i < petals; i++) {
+        const a = (i / petals) * Math.PI * 2;
+        ctx.save();
+        ctx.rotate(a);
+        ctx.fillStyle = i % 2 === 0 ? flowerColor : '#f5b81d';
+        ctx.beginPath();
+        ctx.moveTo(-1.5, 0);
+        ctx.lineTo(-2.2, -16);
+        ctx.lineTo(2.2, -16);
+        ctx.lineTo(1.5, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.fillStyle = '#d98a14';
+      ctx.beginPath();
+      ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (type === 'sumire') {
+    // スミレのうなだれる紫の花
+    ctx.rotate(angle + Math.PI * 0.65);
+    ctx.fillStyle = '#4a3563';
+    ctx.beginPath();
+    ctx.ellipse(-5, 2, 6, 3, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    const petalAngles = [-0.85, -0.3, 0.3, 0.85, 0];
+    petalAngles.forEach((pa, idx) => {
+      ctx.save();
+      ctx.rotate(pa);
+      ctx.fillStyle = idx === 4 ? '#5c3b82' : flowerColor;
+      ctx.beginPath();
+      ctx.ellipse(7, 0, idx === 4 ? 9 : 7.5, idx === 4 ? 5 : 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    ctx.fillStyle = '#f2ede4';
+    ctx.beginPath();
+    ctx.arc(2, 0, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // オオバコの細長い花穂
+    ctx.rotate(angle + Math.PI * 0.5);
+    const spikeLen = 36;
+    ctx.strokeStyle = stemColor;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.lineTo(0, -spikeLen);
+    ctx.stroke();
+
+    for (let sy = 4; sy > -spikeLen; sy -= 3.5) {
+      const w = 3.2 * (1 - Math.abs(sy + spikeLen * 0.4) / (spikeLen * 0.85));
+      ctx.fillStyle = sy > -spikeLen * 0.45 ? '#8f9e6b' : '#b8c499';
+      ctx.beginPath();
+      ctx.ellipse(-2.2, sy, Math.max(1.5, w), 1.8, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(2.2, sy - 1.5, Math.max(1.5, w), 1.8, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+// 紐（Verlet積分）による根っこの物理演算
+// groundY が指定されている場合は「地中（y > groundY）」の節が土の穴（holeX）に押し込められ、
+// 土から出た節だけが重力・わずかな弾性・揺れに従ってくにゃっと垂れ下がる
+function updateTaprootPhysics(taproot, anchorX, anchorY, groundY = null, holeX = anchorX, time = 0) {
+  if (!taproot || !taproot.nodes || taproot.nodes.length === 0) return;
+
+  const nodes = taproot.nodes;
+
+  // 初回配置時にすべての節をアンカー基準のワールド座標に揃える
+  if (!taproot.initialized) {
+    for (let i = 0; i < nodes.length; i++) {
+      const nx = anchorX;
+      const ny = anchorY + i * taproot.segLen;
+      nodes[i].x = nx;
+      nodes[i].y = ny;
+      nodes[i].oldX = nx;
+      nodes[i].oldY = ny;
+    }
+    for (const lat of taproot.laterals) {
+      const parent = nodes[Math.min(lat.attachIdx, nodes.length - 1)];
+      for (let j = 0; j < lat.nodes.length; j++) {
+        lat.nodes[j].x = parent.x;
+        lat.nodes[j].y = parent.y + j * lat.segLen;
+        lat.nodes[j].oldX = lat.nodes[j].x;
+        lat.nodes[j].oldY = lat.nodes[j].y;
+      }
+    }
+    taproot.initialized = true;
+  }
+
+  // 1. 主根の節のVerlet積分（重力と減衰）
+  nodes[0].x = anchorX;
+  nodes[0].y = anchorY;
+  nodes[0].oldX = anchorX;
+  nodes[0].oldY = anchorY;
+
+  const gravity = 0.58;
+  const damping = 0.86;
+
+  for (let i = 1; i < nodes.length; i++) {
+    const n = nodes[i];
+    const vx = (n.x - n.oldX) * damping;
+    const vy = (n.y - n.oldY) * damping;
+    n.oldX = n.x;
+    n.oldY = n.y;
+
+    // そよ風によるごく微弱なゆらぎ
+    const breeze = groundY === null ? Math.sin(time * 0.0035 + i * 0.7) * 0.06 : 0;
+    n.x += vx + breeze;
+    n.y += vy + gravity;
+  }
+
+  // 主根の距離制約と地中拘束（反復ソルバ）
+  for (let iter = 0; iter < 5; iter++) {
+    nodes[0].x = anchorX;
+    nodes[0].y = anchorY;
+
+    for (let i = 0; i < nodes.length - 1; i++) {
+      const a = nodes[i];
+      const b = nodes[i + 1];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 0.0001;
+      const diff = (dist - taproot.segLen) / dist;
+
+      if (i === 0) {
+        b.x -= dx * diff;
+        b.y -= dy * diff;
+      } else {
+        a.x += dx * diff * 0.45;
+        a.y += dy * diff * 0.45;
+        b.x -= dx * diff * 0.55;
+        b.y -= dy * diff * 0.55;
+      }
+    }
+
+    // 地中に埋まっている部分は土の圧力で穴の中心に真っ直ぐ拘束する
+    if (groundY !== null) {
+      for (let i = 1; i < nodes.length; i++) {
+        if (nodes[i].y > groundY) {
+          nodes[i].x += (holeX - nodes[i].x) * 0.85;
+        }
+      }
+    }
+  }
+
+  // 2. 側根（主根の節から生える細い紐）の物理演算
+  for (const lat of taproot.laterals) {
+    const parentIdx = Math.min(lat.attachIdx, nodes.length - 1);
+    const parent = nodes[parentIdx];
+    const lNodes = lat.nodes;
+
+    lNodes[0].x = parent.x;
+    lNodes[0].y = parent.y;
+    lNodes[0].oldX = parent.x;
+    lNodes[0].oldY = parent.y;
+
+    const inGround = groundY !== null && parent.y > groundY - 2;
+
+    for (let j = 1; j < lNodes.length; j++) {
+      const ln = lNodes[j];
+      const vx = (ln.x - ln.oldX) * 0.82;
+      const vy = (ln.y - ln.oldY) * 0.82;
+      ln.oldX = ln.x;
+      ln.oldY = ln.y;
+
+      // 根元付近の節にだけ、主根から外側へ少し張り出す柔らかい弾性を与える（先端は重力に任せる）
+      let springX = 0;
+      if (!inGround && j <= 2) {
+        springX = lat.rootSpring * (0.42 / j);
+      }
+      const airFlutter = !inGround ? Math.sin(time * 0.004 + lat.wigglePhase + j) * 0.05 : 0;
+
+      ln.x += vx + springX + airFlutter;
+      ln.y += vy + gravity * 0.92;
+    }
+
+    // 側根の距離制約と地中拘束
+    for (let iter = 0; iter < 4; iter++) {
+      lNodes[0].x = parent.x;
+      lNodes[0].y = parent.y;
+
+      for (let j = 0; j < lNodes.length - 1; j++) {
+        const a = lNodes[j];
+        const b = lNodes[j + 1];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 0.0001;
+        const diff = (dist - lat.segLen) / dist;
+
+        if (j === 0) {
+          b.x -= dx * diff;
+          b.y -= dy * diff;
+        } else {
+          a.x += dx * diff * 0.4;
+          a.y += dy * diff * 0.4;
+          b.x -= dx * diff * 0.6;
+          b.y -= dy * diff * 0.6;
+        }
+      }
+
+      // 地表より下にある側根の節は土の穴に押し込められて閉じる
+      if (groundY !== null) {
+        for (let j = 1; j < lNodes.length; j++) {
+          if (lNodes[j].y > groundY) {
+            lNodes[j].x += (holeX - lNodes[j].x) * 0.9;
+          }
+        }
+      }
+    }
+  }
+}
+
+// 物理演算された節（ノード）列から双子葉類の「主根＋側根」を描画
+function drawTaprootSystem(ctx, taproot, offsetX = 0, time = 0) {
+  if (!taproot || !taproot.nodes || taproot.nodes.length < 2) return;
+
+  const nodes = taproot.nodes;
+  const wTop = taproot.baseWidth;
+  const wTip = taproot.snapped ? wTop * 0.48 : 1.0;
+
+  // 1. 側根（柔らかい紐の節を滑らかな曲線で結ぶ）
+  for (const lat of taproot.laterals) {
+    const lNodes = lat.nodes;
+    if (!lNodes || lNodes.length < 2) continue;
+
+    ctx.strokeStyle = '#e6dec8';
+    ctx.lineWidth = lat.thickness;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    ctx.beginPath();
+    ctx.moveTo(lNodes[0].x - offsetX, lNodes[0].y);
+    for (let j = 1; j < lNodes.length - 1; j++) {
+      const xc = (lNodes[j].x + lNodes[j + 1].x) * 0.5 - offsetX;
+      const yc = (lNodes[j].y + lNodes[j + 1].y) * 0.5;
+      ctx.quadraticCurveTo(lNodes[j].x - offsetX, lNodes[j].y, xc, yc);
+    }
+    const last = lNodes[lNodes.length - 1];
+    ctx.lineTo(last.x - offsetX, last.y);
+    ctx.stroke();
+
+    // 枝分かれする二次側根も重力に従って下へ垂れ下がる
+    if (lat.hasSubBranch && lNodes.length > lat.subNodeIdx) {
+      const sn = lNodes[lat.subNodeIdx];
+      const nextN = lNodes[Math.min(lat.subNodeIdx + 1, lNodes.length - 1)];
+      const bx = sn.x - offsetX;
+      const by = sn.y;
+      // 親の側根が広がっている度合いに応じて二次側根も自然に垂れる
+      const spreadRatio = Math.min(1, Math.abs(nextN.x - lNodes[0].x) / (lat.len * 0.35 + 1));
+      const subOutX = lat.subSide * lat.subLen * 0.35 * spreadRatio;
+      const flutter = Math.sin(time * 0.004 + lat.wigglePhase) * 1.5 * spreadRatio;
+
+      ctx.lineWidth = Math.max(0.65, lat.thickness * 0.52);
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(
+        bx + subOutX * 0.85,
+        by + lat.subLen * 0.45,
+        bx + subOutX * 0.7 + flutter,
+        by + lat.subLen * 0.98
+      );
+      ctx.stroke();
+    }
+
+    // 側根に絡みついた小さな土の粒（振ると落ちる）
+    if (lat.dirts) {
+      for (const d of lat.dirts) {
+        if (d.attached && lNodes.length > d.nodeIdx) {
+          const dn = lNodes[d.nodeIdx];
+          ctx.fillStyle = d.color;
+          ctx.beginPath();
+          ctx.arc(dn.x - offsetX + d.offsetX, dn.y + d.offsetY, d.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // 2. 太い主根（直根）本体を節の軌跡に沿って描画
+  const leftPts = [];
+  const rightPts = [];
+  const count = nodes.length - 1;
+
+  for (let i = 0; i <= count; i++) {
+    const t = i / count;
+    const curr = nodes[i];
+    const prev = nodes[Math.max(0, i - 1)];
+    const next = nodes[Math.min(count, i + 1)];
+
+    const tx = next.x - prev.x;
+    const ty = next.y - prev.y;
+    const len = Math.hypot(tx, ty) || 1;
+    const nx = -ty / len;
+    const ny = tx / len;
+
+    const halfW = ((wTop * (1 - t) + wTip * t) * 0.5) * (1 + Math.sin(t * 14) * 0.05);
+    const px = curr.x - offsetX;
+    const py = curr.y;
+
+    leftPts.push({ x: px - nx * halfW, y: py - ny * halfW });
+    rightPts.push({ x: px + nx * halfW, y: py + ny * halfW });
+  }
+
+  const topY = nodes[0].y;
+  const botY = nodes[count].y;
+  const rootGrad = ctx.createLinearGradient(0, topY, 0, Math.max(topY + 10, botY));
+  rootGrad.addColorStop(0, '#f4f0e1');
+  rootGrad.addColorStop(0.35, '#e8dfc6');
+  rootGrad.addColorStop(0.8, '#d4c6a5');
+  rootGrad.addColorStop(1, '#c4b38e');
+
+  ctx.fillStyle = rootGrad;
+  ctx.beginPath();
+  ctx.moveTo(leftPts[0].x, leftPts[0].y);
+  for (let i = 1; i < leftPts.length; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+  for (let i = rightPts.length - 1; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(138, 122, 92, 0.45)';
+  ctx.lineWidth = 1.0;
+  ctx.stroke();
+
+  // 主根表面の横シワ
+  ctx.strokeStyle = 'rgba(148, 130, 98, 0.35)';
+  ctx.lineWidth = 0.9;
+  for (let i = 1; i < count; i++) {
+    const l = leftPts[i];
+    const r = rightPts[i];
+    ctx.beginPath();
+    ctx.moveTo(l.x + (r.x - l.x) * 0.15, l.y + (r.y - l.y) * 0.15);
+    ctx.quadraticCurveTo(
+      (l.x + r.x) * 0.5,
+      (l.y + r.y) * 0.5 + 1.5,
+      r.x - (r.x - l.x) * 0.15,
+      r.y - (r.y - l.y) * 0.15
+    );
+    ctx.stroke();
+  }
+
+  // ちぎれた場合の白っぽい断面
+  if (taproot.snapped) {
+    const last = nodes[count];
+    ctx.fillStyle = '#faf8f0';
+    ctx.beginPath();
+    ctx.ellipse(last.x - offsetX, last.y, wTip * 0.48, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. 主根に付着している大きめの土塊
+  if (taproot.tapDirts) {
+    for (const d of taproot.tapDirts) {
+      if (d.attached && nodes.length > d.nodeIdx) {
+        const dn = nodes[d.nodeIdx];
+        ctx.fillStyle = d.color;
+        ctx.beginPath();
+        ctx.ellipse(
+          dn.x - offsetX + d.offsetX,
+          dn.y + d.offsetY,
+          d.size * 1.15,
+          d.size * 0.85,
+          0.3,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+    }
+  }
+}
+
+// 周囲の雑草を不規則・群生分布で補充する
+const populatedChunks = new Set();
+
+function ensureWeedsAround(centerX) {
+  const chunkSize = 520;
+  const currentChunk = Math.floor(centerX / chunkSize);
+
+  weeds = weeds.filter(w => Math.abs(w.worldX - centerX) < chunkSize * 4);
+  for (const c of populatedChunks) {
+    if (Math.abs(c - currentChunk) > 4) {
+      populatedChunks.delete(c);
+    }
+  }
+
+  for (let c = currentChunk - 2; c <= currentChunk + 2; c++) {
+    if (populatedChunks.has(c)) continue;
+    populatedChunks.add(c);
+
+    const chunkStart = c * chunkSize;
+    const clusterCount = 1 + Math.floor(Math.random() * 2);
+    for (let k = 0; k < clusterCount; k++) {
+      const clusterCenter = chunkStart + Math.random() * chunkSize;
+      const weedsInCluster = 1 + Math.floor(Math.random() * 4);
+
+      for (let i = 0; i < weedsInCluster; i++) {
+        const offset = ((Math.random() + Math.random() + Math.random()) / 3 - 0.5) * 190;
+        const wx = clusterCenter + offset;
+
+        const tooClose = weeds.some(w => Math.abs(w.worldX - wx) < 34);
+        if (!tooClose) {
+          weeds.push(new Weed(wx));
+        }
+      }
+    }
+  }
+}
+
+function spawnDirt(worldX, y, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      worldX: worldX + (Math.random() - 0.5) * 28,
+      y: y,
+      vx: (Math.random() - 0.5) * 4.5,
+      vy: -Math.random() * 4.5 - 1.5,
+      size: 2.5 + Math.random() * 3.8,
+      life: 1.0
+    });
+  }
+}
+
+function distToSegment(px, py, x1, y1, x2, y2) {
+  const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
+  if (l2 === 0) return Math.hypot(px - x1, py - y1);
+  let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t * (x2 - x1)), py - (y1 + t * (y2 - y1)));
+}
+
+function getEventPos(e) {
+  if (e.touches && e.touches.length > 0) {
+    return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  }
+  if (e.changedTouches && e.changedTouches.length > 0) {
+    return { x: e.changedTouches[0].clientX, y: e.changedTouches[0].clientY };
+  }
+  return { x: e.clientX, y: e.clientY };
+}
+
+function handleStart(e) {
+  unlockAudio();
+  const pos = getEventPos(e);
+  pointer.down = true;
+  pointer.x = pos.x;
+  pointer.y = pos.y;
+  pointer.prevX = pos.x;
+  pointer.prevY = pos.y;
+
+  let closest = null;
+  let minDist = 58;
+
+  // 手前の草を優先して判定できるよう手前順でチェック
+  const sortedForPick = [...weeds].sort((a, b) => b.depth - a.depth);
+  for (const w of sortedForPick) {
+    if (w.state !== 'planted') continue;
+    const gx = w.getScreenX();
+    const gy = w.getGroundY();
+    const dist = distToSegment(pos.x, pos.y, gx, gy - 12 * w.perspectiveScale, gx, gy - w.baseHeight * 0.65);
+    if (dist < minDist) {
+      minDist = dist;
+      closest = w;
+      break;
+    }
+  }
+
+  if (closest) {
+    activeWeed = closest;
+    playPullResultSound('grab');
+    startTensionSound();
+    if (!hasPulledOnce) {
+      hasPulledOnce = true;
+      setTimeout(() => {
+        hintEl.style.opacity = '0';
+      }, 2500);
+    }
+  } else {
+    isPanning = true;
+    panStartX = pos.x;
+    panStartCameraX = targetCameraX;
+  }
+}
+
+// 根が抜け切った瞬間に位置ジャンプせず滑らかに手持ち状態へ移行させる
+function completeWeedPull(weed, targetX, targetY) {
+  stopTensionSound();
+  const quality = Math.min(1, weed.rootDepth / 190);
+  playPullResultSound('clean', quality);
+  spawnDirt(weed.getScreenX() + cameraX, weed.getGroundY(), 12);
+
+  const gy = weed.getGroundY();
+  const baseY = gy - weed.taproot.depth;
+  const currentGripX = weed.getScreenX() + weed.shakeX * 0.45;
+  const currentGripY = baseY - 34 * weed.perspectiveScale;
+
+  const transferredTaproot = {
+    ...weed.taproot,
+    nodes: weed.taproot.nodes.map(n => ({ ...n })),
+    tapDirts: weed.taproot.tapDirts ? weed.taproot.tapDirts.map(d => ({ ...d })) : [],
+    laterals: weed.taproot.laterals.map(l => ({
+      ...l,
+      nodes: l.nodes.map(ln => ({ ...ln })),
+      dirts: l.dirts ? l.dirts.map(d => ({ ...d })) : []
+    }))
+  };
+
+  heldWeed = {
+    type: weed.type,
+    perspectiveScale: weed.perspectiveScale,
+    baseHeight: weed.baseHeight,
+    leaves: weed.leaves,
+    stalks: weed.stalks,
+    taproot: transferredTaproot,
+    stemColor: weed.stemColor,
+    stemHighlight: weed.stemHighlight,
+    flowerColor: weed.flowerColor,
+    x: currentGripX,
+    y: currentGripY,
+    targetX: targetX,
+    targetY: targetY,
+    angle: 0,
+    velAngle: (Math.random() - 0.5) * 0.06
+  };
+
+  weeds = weeds.filter(w => w !== weed);
+  if (activeWeed === weed) {
+    activeWeed = null;
+  }
+}
+
+function handleMove(e) {
+  if (!pointer.down) return;
+  const pos = getEventPos(e);
+  const dy = pointer.prevY - pos.y;
+  const dx = pos.x - pointer.prevX;
+
+  if (activeWeed) {
+    const pullDelta = Math.max(0, dy);
+    const speed = pullDelta;
+
+    if (pullDelta > 0) {
+      // 抜けるにつれて地中の摩擦が減り、後半ほど滑らかに抜けやすくなる
+      const loosenFactor = 1 + Math.pow(Math.max(0, activeWeed.progress - 0.45), 1.5) * 2.2;
+      const gentleGain = (Math.min(pullDelta, 8.5) * loosenFactor) / (activeWeed.rootDepth * activeWeed.resistance * 0.78);
+      activeWeed.progress += gentleGain;
+      activeWeed.releaseVel = Math.max(activeWeed.releaseVel, gentleGain * 0.55);
+
+      // 抜けかけの終盤は張力が溜まりにくくする
+      const gripHold = Math.max(0.25, 1 - activeWeed.progress * 0.75);
+      const excessSpeed = Math.max(0, speed - 7.0);
+      activeWeed.tension += (excessSpeed * 0.045 * activeWeed.resistance * gripHold) - 0.014;
+      activeWeed.tension = Math.max(0, activeWeed.tension);
+
+      updateTensionSound(activeWeed.tension * gripHold, speed * gripHold);
+
+      // 1. ちぎれ判定（地上部の付け根からブチッとちぎれ、地面に葉の切り株と根が残る）
+      if (activeWeed.tension >= 1.0) {
+        stopTensionSound();
+        playPullResultSound('snap');
+        spawnDirt(activeWeed.getScreenX() + cameraX, activeWeed.getGroundY(), 7);
+
+        const gy = activeWeed.getGroundY();
+        const baseY = gy - activeWeed.progress * activeWeed.taproot.depth;
+        const currentGripX = activeWeed.getScreenX() + activeWeed.shakeX * 0.45;
+        const currentGripY = baseY - 34 * activeWeed.perspectiveScale;
+
+        heldWeed = {
+          type: activeWeed.type,
+          perspectiveScale: activeWeed.perspectiveScale,
+          baseHeight: activeWeed.baseHeight * 0.9,
+          leaves: activeWeed.leaves,
+          stalks: activeWeed.stalks,
+          taproot: null,
+          stemColor: activeWeed.stemColor,
+          stemHighlight: activeWeed.stemHighlight,
+          flowerColor: activeWeed.flowerColor,
+          x: currentGripX,
+          y: currentGripY,
+          targetX: pos.x,
+          targetY: pos.y,
+          angle: 0,
+          velAngle: (Math.random() - 0.5) * 0.12
+        };
+
+        activeWeed.state = 'snapped_base';
+        activeWeed = null;
+      }
+      // 2. 綺麗に抜けきった判定（位置を飛ばさずそのまま手元へ追従させる）
+      else if (activeWeed.progress >= 1.0) {
+        completeWeedPull(activeWeed, pos.x, pos.y);
+      }
+    } else {
+      activeWeed.tension = Math.max(0, activeWeed.tension - 0.04);
+      activeWeed.releaseVel *= 0.85;
+      updateTensionSound(activeWeed.tension, 0);
+    }
+  } else if (heldWeed) {
+    heldWeed.targetX = pos.x;
+    heldWeed.targetY = pos.y;
+    heldWeed.velAngle += dx * 0.0035;
+
+    const shakeSpeed = Math.hypot(dx, dy);
+    if (shakeSpeed > 4.5) {
+      playShakeSound(shakeSpeed);
+      shakeOffDirtFromHeldWeed(heldWeed, shakeSpeed, dx);
+    }
+  } else if (isPanning) {
+    targetCameraX = panStartCameraX - (pos.x - panStartX);
+  }
+
+  pointer.prevX = pos.x;
+  pointer.prevY = pos.y;
+}
+
+// 抜いた草を振ったときに根の土塊をポロポロ落とす（粘着力が高い粒ほど落ちにくい）
+function shakeOffDirtFromHeldWeed(weed, shakeSpeed, dx) {
+  if (!weed || !weed.taproot) return;
+  // 振りの勢いを0〜1のパワーに換算（かなり強く振らないと高い数値にならない）
+  const shakePower = Math.min(1.0, Math.max(0, (shakeSpeed - 7.5) / 28));
+  if (shakePower <= 0) return;
+
+  if (weed.taproot.tapDirts) {
+    for (const d of weed.taproot.tapDirts) {
+      if (!d.attached) continue;
+      // 振るたびに粘着力がほんの少しずつ弱まる（頑固な粒は極わずかしか減らない）
+      d.stickiness -= shakePower * (d.stickiness > 0.9 ? 0.008 : 0.035);
+      if (shakePower > d.stickiness * 0.65 && Math.random() < (1 - d.stickiness) * 0.35) {
+        d.attached = false;
+        const n = weed.taproot.nodes[d.nodeIdx];
+        if (n) {
+          particles.push({
+            worldX: n.x + d.offsetX + cameraX,
+            y: n.y + d.offsetY,
+            vx: dx * 0.15 + (Math.random() - 0.5) * 2.5,
+            vy: Math.random() * 1.5,
+            size: d.size,
+            life: 1.0
+          });
+        }
+      }
+    }
+  }
+
+  for (const lat of weed.taproot.laterals) {
+    if (!lat.dirts) continue;
+    for (const d of lat.dirts) {
+      if (!d.attached) continue;
+      d.stickiness -= shakePower * (d.stickiness > 0.9 ? 0.01 : 0.045);
+      if (shakePower > d.stickiness * 0.6 && Math.random() < (1 - d.stickiness) * 0.42) {
+        d.attached = false;
+        const n = lat.nodes[d.nodeIdx];
+        if (n) {
+          particles.push({
+            worldX: n.x + d.offsetX + cameraX,
+            y: n.y + d.offsetY,
+            vx: dx * 0.18 + (Math.random() - 0.5) * 2.8,
+            vy: Math.random() * 1.5,
+            size: d.size,
+            life: 1.0
+          });
+        }
+      }
+    }
+  }
+}
+
+function handleEnd() {
+  pointer.down = false;
+  isPanning = false;
+  stopTensionSound();
+
+  if (activeWeed) {
+    activeWeed = null;
+  }
+  if (heldWeed) {
+    droppedWeeds.push({
+      ...heldWeed,
+      vx: (Math.random() - 0.5) * 2.5,
+      vy: 1.5,
+      rotSpeed: (Math.random() - 0.5) * 0.08,
+      alpha: 1.0
+    });
+    heldWeed = null;
+  }
+}
+
+canvas.addEventListener('mousedown', handleStart);
+window.addEventListener('mousemove', handleMove);
+window.addEventListener('mouseup', handleEnd);
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  handleStart(e);
+}, { passive: false });
+
+window.addEventListener('touchmove', (e) => {
+  if (pointer.down) e.preventDefault();
+  handleMove(e);
+}, { passive: false });
+
+window.addEventListener('touchend', handleEnd);
+window.addEventListener('touchcancel', handleEnd);
+
+// 草オブジェクト（手持ち・落下中）を描画する共通関数
+function drawFloatingWeed(item, time = 0) {
+  const sc = item.perspectiveScale || 1.0;
+  const gripOffset = 34 * sc;
+
+  // 根元（回転した葉の付け根位置）に紐のアンカーを繋いで物理シミュレーションを更新
+  if (item.taproot) {
+    const anchorX = item.x - Math.sin(item.angle) * gripOffset;
+    const anchorY = item.y + Math.cos(item.angle) * gripOffset;
+    updateTaprootPhysics(item.taproot, anchorX, anchorY, null, anchorX, time);
+
+    ctx.save();
+    if (item.alpha !== undefined) ctx.globalAlpha = item.alpha;
+    drawTaprootSystem(ctx, item.taproot, 0, time);
+    ctx.restore();
+  }
+
+  ctx.save();
+  ctx.translate(item.x, item.y);
+  ctx.rotate(item.angle);
+  if (item.alpha !== undefined) ctx.globalAlpha = item.alpha;
+
+  drawDicotFoliage(
+    ctx,
+    item.type,
+    0,
+    gripOffset,
+    item.leaves,
+    item.stalks,
+    item.flowerColor,
+    item.stemColor,
+    0.72,
+    item.angle * 18,
+    0,
+    sc
+  );
+
+  ctx.restore();
+}
+
+function drawHeldWeed(time) {
+  if (!heldWeed) return;
+  // 抜けた瞬間の位置から指の位置へ緩やかに追従させる
+  const prevX = heldWeed.x;
+  heldWeed.x += (heldWeed.targetX - heldWeed.x) * 0.16;
+  heldWeed.y += (heldWeed.targetY - heldWeed.y) * 0.16;
+  heldWeed.velAngle += (heldWeed.x - prevX) * 0.0025;
+
+  heldWeed.velAngle += -heldWeed.angle * 0.08;
+  heldWeed.velAngle *= 0.9;
+  heldWeed.angle += heldWeed.velAngle;
+
+  drawFloatingWeed(heldWeed, time);
+}
+
+function updateAndDrawDroppedWeeds(time) {
+  for (let i = droppedWeeds.length - 1; i >= 0; i--) {
+    const d = droppedWeeds[i];
+    d.x += d.vx;
+    d.y += d.vy;
+    d.vy += 0.45;
+    d.angle += d.rotSpeed;
+
+    if (d.y > height * 0.78) {
+      d.alpha -= 0.035;
+    }
+    if (d.alpha <= 0 || d.y > height + 200) {
+      droppedWeeds.splice(i, 1);
+      continue;
+    }
+    drawFloatingWeed(d, time);
+  }
+}
+
+// 接写（マクロ）背景：ボケ感のある奥の草むら＋手前の豊かな土の質感
+function drawBackground(time) {
+  const horizonY = height * 0.56;
+  const gy = height * 0.64;
+
+  // 1. 奥の草むらの柔らかいボケ背景
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, horizonY + 18);
+  bgGrad.addColorStop(0, '#cfd7c3');
+  bgGrad.addColorStop(0.55, '#bcc7ad');
+  bgGrad.addColorStop(1, '#99a388');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, width, horizonY + 24);
+  // 木漏れ日の玉ボケ
+  for (let i = 0; i < bokehOrbs.length; i++) {
+    const b = bokehOrbs[i];
+    const bx = ((b.x - cameraX * b.parallax) % (width + 200) + (width + 200)) % (width + 200) - 100;
+    const by = b.y * gy;
+    const rad = b.r;
+    const orbGrad = ctx.createRadialGradient(bx, by, 0, bx, by, rad);
+    orbGrad.addColorStop(0, `rgba(255, 252, 235, ${b.alpha})`);
+    orbGrad.addColorStop(1, 'rgba(255, 252, 235, 0)');
+    ctx.fillStyle = orbGrad;
+    ctx.beginPath();
+    ctx.arc(bx, by, rad, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 奥でぼやけて揺れる草のシルエット
+  const bgTileW = 320;
+  const startBgTile = Math.floor((cameraX * 0.35) / bgTileW) - 1;
+  const endBgTile = startBgTile + Math.ceil(width / bgTileW) + 3;
+
+  ctx.save();
+  for (let t = startBgTile; t <= endBgTile; t++) {
+    const baseScreenX = t * bgTileW - cameraX * 0.35;
+    for (let i = 0; i < 6; i++) {
+      const s1 = Math.abs(Math.sin(t * 71.3 + i * 29.1));
+      const s2 = Math.abs(Math.cos(t * 37.9 + i * 53.7));
+      const bx = baseScreenX + s1 * bgTileW;
+      const bh = 120 + s2 * 180;
+      const sway = Math.sin(time * 0.0008 + t + i) * 14;
+
+      ctx.strokeStyle = i % 2 === 0 ? 'rgba(136, 150, 118, 0.32)' : 'rgba(154, 168, 134, 0.28)';
+      ctx.lineWidth = 10 + s1 * 10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, gy + 10);
+      ctx.quadraticCurveTo(bx + sway * 0.5, gy - bh * 0.5, bx + sway + (s2 - 0.5) * 60, gy - bh);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  // 2. 手前の土の地表〜断面（奥の地表から手前にかけて奥行きグラデーション）
+  const dirtGrad = ctx.createLinearGradient(0, horizonY - 4, 0, height);
+  dirtGrad.addColorStop(0, '#998c76');
+  dirtGrad.addColorStop(0.14, '#877a65');
+  dirtGrad.addColorStop(0.32, '#786b57');
+  dirtGrad.addColorStop(0.65, '#665a48');
+  dirtGrad.addColorStop(1, '#524738');
+  ctx.fillStyle = dirtGrad;
+  ctx.fillRect(0, horizonY - 4, width, height - horizonY + 4);
+
+  // 波打つ自然な奥側の地表ライン
+  ctx.fillStyle = '#8b7e69';
+  ctx.beginPath();
+  ctx.moveTo(0, height);
+  for (let sx = 0; sx <= width + 30; sx += 30) {
+    const wx = sx + cameraX * 0.88;
+    const bump = Math.sin(wx * 0.015) * 4 + Math.cos(wx * 0.043) * 2.5;
+    ctx.lineTo(sx, horizonY + bump);
+  }
+  ctx.lineTo(width, height);
+  ctx.closePath();
+  ctx.fill();
+
+  // 土の粒・小石・苔のディテール（奥は小さく、手前は大きく）
+  const tileW = 280;
+  const startTile = Math.floor(cameraX / tileW) - 1;
+  const endTile = startTile + Math.ceil(width / tileW) + 3;
+
+  for (let t = startTile; t <= endTile; t++) {
+    const baseScreenX = t * tileW - cameraX;
+
+    for (let m = 0; m < 4; m++) {
+      const ms1 = Math.abs(Math.sin(t * 51.2 + m * 17.7));
+      const ms2 = Math.abs(Math.cos(t * 23.4 + m * 41.3));
+      const mx = baseScreenX + ms1 * tileW;
+      const my = horizonY + 6 + ms2 * 52;
+      const depthRatio = Math.min(1, Math.max(0, (my - horizonY) / 70));
+      const mScale = 0.65 + depthRatio * 0.55;
+      ctx.fillStyle = 'rgba(104, 120, 74, 0.25)';
+      ctx.beginPath();
+      ctx.ellipse(mx, my, (14 + ms1 * 18) * mScale, (3.5 + ms2 * 3.5) * mScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (let i = 0; i < 22; i++) {
+      const seed = Math.abs(Math.sin(t * 91.7 + i * 37.3));
+      const seed2 = Math.abs(Math.cos(t * 43.1 + i * 19.9));
+      const px = baseScreenX + seed * tileW;
+      const py = horizonY + 3 + seed2 * (height - horizonY - 12);
+      const depthRatio = Math.min(1, Math.max(0, (py - horizonY) / (height - horizonY)));
+      const r = (1.6 + seed * 4.2) * (0.65 + depthRatio * 0.7);
+
+      if (i % 4 === 0) {
+        ctx.fillStyle = 'rgba(42, 35, 27, 0.32)';
+        ctx.beginPath();
+        ctx.ellipse(px + 1.5, py + 2, r * 1.4, r * 0.85, 0.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = i % 8 === 0 ? '#a89f91' : '#8c8274';
+        ctx.beginPath();
+        ctx.ellipse(px, py, r * 1.35, r * 0.8, 0.1, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(54, 46, 36, 0.25)' : 'rgba(186, 174, 154, 0.14)';
+        ctx.beginPath();
+        ctx.ellipse(px, py, r * 1.2, r * 0.75, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+}
+
+function initBokeh() {
+  bokehOrbs = [];
+  for (let i = 0; i < 16; i++) {
+    bokehOrbs.push({
+      x: Math.random() * 1600,
+      y: 0.1 + Math.random() * 0.75,
+      r: 25 + Math.random() * 55,
+      alpha: 0.12 + Math.random() * 0.22,
+      parallax: 0.12 + Math.random() * 0.18
+    });
+  }
+}
+
+function resize() {
+  width = window.innerWidth;
+  height = window.innerHeight;
+  dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  canvas.width = Math.floor(width * dpr);
+  canvas.height = Math.floor(height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+window.addEventListener('resize', resize);
+
+function loop(time) {
+  cameraX += (targetCameraX - cameraX) * 0.18;
+
+  ensureWeedsAround(cameraX + width * 0.5);
+
+  ctx.clearRect(0, 0, width, height);
+  drawBackground(time);
+
+  weeds.sort((a, b) => a.depthOffset - b.depthOffset);
+
+  for (const w of weeds) {
+    w.update(time);
+    w.draw(ctx, time);
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.worldX += p.vx;
+    p.y += p.vy;
+    p.vy += 0.26;
+    p.life -= 0.03;
+    if (p.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+    ctx.fillStyle = `rgba(68, 58, 46, ${p.life})`;
+    ctx.beginPath();
+    ctx.arc(p.worldX - cameraX, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  updateAndDrawDroppedWeeds(time);
+  drawHeldWeed(time);
+
+  requestAnimationFrame(loop);
+}
+
+window.onload = function () {
+  resize();
+  initBokeh();
+  ensureWeedsAround(width * 0.5);
+  requestAnimationFrame(loop);
+};
+</script>
+</body>
+</html>
